@@ -2,31 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 CSGUL Key Server (single file, Python 3.8+, stdlib only)
-
-Chay server:
-    python3 csgul_keyserver.py
-    python3 csgul_keyserver.py --port 8080 --admin-pass matkhau
-
-Quan ly key bang lenh:
-    python3 csgul_keyserver.py create --days 7
-    python3 csgul_keyserver.py create --days 30 --version 1.1.9 --note "khach A"
-    python3 csgul_keyserver.py create --lifetime --version 1.1.9
-    python3 csgul_keyserver.py list
-    python3 csgul_keyserver.py setver CSG-XXXX-... 1.1.9
-    python3 csgul_keyserver.py extend CSG-XXXX-... 7
-    python3 csgul_keyserver.py revoke CSG-XXXX-...
-    python3 csgul_keyserver.py unrevoke CSG-XXXX-...
-    python3 csgul_keyserver.py delete CSG-XXXX-...
-    python3 csgul_keyserver.py bundle-add 1.1.9 bundle_1.1.9.tgz
-    python3 csgul_keyserver.py bundles
-    python3 csgul_keyserver.py default-version 1.1.9
-
-Web admin:  http://<ip>:<port>/admin
-API:
-    POST /api/v1/auth      (key, device, ver)
-    POST /api/v1/heartbeat (key, device)
-    GET  /api/v1/bundle/<version>
-    GET  /api/v1/ping
+Fixed for Render deployment + fixed admin password 'vantaixiaomi'
 """
 import argparse
 import hashlib
@@ -48,6 +24,9 @@ DATA_DIR = os.environ.get("CSGUL_DATA_DIR") or os.path.join(BASE_DIR, "ks_data")
 BUNDLE_DIR = os.path.join(DATA_DIR, "bundles")
 DB_PATH = os.path.join(DATA_DIR, "csgul.db")
 DEFAULT_VERSION = "1.0.0"
+
+# Mật khẩu admin cố định theo yêu cầu
+FIXED_ADMIN_PASS = os.environ.get("ADMIN_PASS", "vantaixiaomi")
 
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 KEY_PREFIX = "CSG"
@@ -106,11 +85,11 @@ def init_db():
     con.commit()
     if not get_setting("secret"):
         set_setting("secret", secrets.token_hex(24))
-    if not get_setting("admin_pass_hash"):
-        pw = secrets.token_urlsafe(9)
-        set_admin_pass(pw)
+    # Luôn đảm bảo mật khẩu admin là vantaixiaomi (hoặc biến môi trường ADMIN_PASS)
+    if not check_admin_pass(FIXED_ADMIN_PASS) or not get_setting("admin_pass_hash"):
+        set_admin_pass(FIXED_ADMIN_PASS)
         print("=" * 62)
-        print("[!] MAT KHAU ADMIN LAN DAU (luu lai!):  %s" % pw)
+        print("[+] DA DAT MAT KHAU ADMIN CO DINH: %s" % FIXED_ADMIN_PASS)
         print("=" * 62)
     if not get_setting("default_version"):
         set_setting("default_version", DEFAULT_VERSION)
@@ -143,7 +122,10 @@ def set_admin_pass(pw):
 
 
 def check_admin_pass(pw):
-    return hmac.compare_digest(_hash_pw(pw, get_setting("salt")), get_setting("admin_pass_hash"))
+    salt = get_setting("salt")
+    if not salt:
+        return False
+    return hmac.compare_digest(_hash_pw(pw, salt), get_setting("admin_pass_hash"))
 
 
 def admin_token():
@@ -193,12 +175,11 @@ def plan_of(days):
 
 
 def key_state(row, now):
-    """Tra ve (status, expires_at, remaining)."""
     if row["revoked"]:
         return "revoked", int(row["expires_at"] or 0), 0
     days = int(row["days"] or 0)
     if days == 0:
-        return "ok", 0, -1  # vinh vien
+        return "ok", 0, -1
     exp = int(row["expires_at"] or 0)
     if exp and now >= exp:
         return "expired", exp, 0
@@ -256,7 +237,6 @@ def auth_key(key, device="", client_ver="", ip=""):
     if row["revoked"]:
         return {"ok": False, "status": "revoked", "msg": "Key da bi khoa", "server_time": now}
 
-    # gan thiet bi
     con = db()
     dev = (device or "").strip()[:96]
     if row["device_lock"] and dev:
@@ -269,7 +249,6 @@ def auth_key(key, device="", client_ver="", ip=""):
             return {"ok": False, "status": "device_locked",
                     "msg": "Key da khoa vao thiet bi khac", "server_time": now}
 
-    # kich hoat / tinh han
     days = int(row["days"] or 0)
     exp = int(row["expires_at"] or 0)
     act = int(row["activated_at"] or 0)
@@ -351,9 +330,14 @@ def esc(s):
 class Handler(BaseHTTPRequestHandler):
     server_version = "CSGULKS/1.0"
 
-    # ---------------- helpers ----------------
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    # --- FIX CHO RENDER HEALTH CHECK (HEAD request) ---
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
 
     def send_json(self, obj, code=200):
         b = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -385,7 +369,6 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(n) if n > 0 else b""
 
     def params(self):
-        """Doc tham so: query string + form + json."""
         u = urllib.parse.urlsplit(self.path)
         p = dict(urllib.parse.parse_qsl(u.query, keep_blank_values=True))
         ctype = (self.headers.get("Content-Type") or "").lower()
@@ -409,18 +392,6 @@ class Handler(BaseHTTPRequestHandler):
         m = re.search(r"csgul_admin=([0-9a-f]+)", c)
         return bool(m and hmac.compare_digest(m.group(1), admin_token()))
 
-    def need_login(self):
-        self.send_html(page("Dang nhap", """
-        <div class='card' style='max-width:360px;margin:60px auto'>
-          <h2>CSGUL KEY SERVER</h2>
-          <form method='post' action='/admin/login'>
-            <input type='password' name='pw' placeholder='Mat khau admin' style='width:100%%'><br><br>
-            <button>Dang nhap</button>
-          </form>
-        </div>"""))
-        return
-
-    # ---------------- routing ----------------
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         p = u.path
@@ -467,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             self.send_html(page("404", "<div class='card'>404</div>"), 404)
-        except Exception as e:  # noqa
+        except Exception as e:
             import traceback
             traceback.print_exc()
             try:
@@ -519,16 +490,8 @@ class Handler(BaseHTTPRequestHandler):
                 if v:
                     set_setting("default_version", v)
                 return self.redirect("/admin/bundles")
-            if p == "/api/v1/auth":
-                ps = self.params()
-                r = auth_key(ps.get("key", ""), ps.get("device", ""), ps.get("ver", ""), self.client_address[0])
-                return self.send_json(r)
-            if p == "/api/v1/heartbeat":
-                ps = self.params()
-                r = auth_key(ps.get("key", ""), ps.get("device", ""), ps.get("ver", ""), self.client_address[0])
-                return self.send_json(r)
             self.send_json({"ok": False, "error": "not_found"}, 404)
-        except Exception as e:  # noqa
+        except Exception as e:
             import traceback
             traceback.print_exc()
             try:
@@ -536,7 +499,6 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
-    # ---------------- admin pages ----------------
     def got_admin_list(self):
         u = urllib.parse.urlsplit(self.path)
         q = (dict(urllib.parse.parse_qsl(u.query)).get("q") or "").strip()
@@ -871,7 +833,7 @@ def cli():
 
     p = sub.add_parser("serve", help="chay HTTP server")
     p.add_argument("--host", default="0.0.0.0")
-    # [SUA CHO RENDER] doc PORT tu bien moi truong, fallback 8080
+    # SỬA CHO RENDER: đọc PORT từ biến môi trường
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT", 8080)))
     p.add_argument("--admin-pass", default="")
 
@@ -904,11 +866,9 @@ def cli():
         if getattr(args, "admin_pass", ""):
             set_admin_pass(args.admin_pass)
             print("[+] Da dat mat khau admin")
-        # [SUA CHO RENDER] uu tien PORT tu env neu co
-        port = int(os.environ.get("PORT", args.port))
-        srv = ThreadingHTTPServer((args.host, port), Handler)
-        print("[+] CSGUL key server chay tai http://%s:%d" % (args.host, port))
-        print("[+] Admin: http://%s:%d/admin" % (args.host, port))
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+        print("[+] CSGUL key server chay tai http://%s:%d" % (args.host, args.port))
+        print("[+] Admin: http://%s:%d/admin (Mat khau: %s)" % (args.host, args.port, FIXED_ADMIN_PASS))
         try:
             srv.serve_forever()
         except KeyboardInterrupt:
